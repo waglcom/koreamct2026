@@ -1,16 +1,23 @@
 import os
 import asyncio
+import json
 from pathlib import Path
+from urllib.parse import quote
+from urllib.request import Request, urlopen
+from urllib.error import HTTPError, URLError
 
 # 참조 추가
 from agent_framework import tool, Agent
 from agent_framework.azure import AzureOpenAIResponsesClient
-from azure.identity import AzureCliCredential
+from azure.identity import AzureCliCredential, ClientSecretCredential
+from dotenv import load_dotenv
 from pydantic import Field
 from typing import Annotated
 
 
 async def main():
+    load_dotenv(Path(__file__).parent / '.env')
+
     # 콘솔을 지웁니다
     os.system('cls' if os.name=='nt' else 'clear')
 
@@ -24,7 +31,7 @@ async def main():
     user_prompt = input(f"파일에 있는 비용 데이터는 다음과 같습니다.:\n\n{data}\n\n어떻게 도와드리면 될까요?\n\n")
     
     # 비동기 에이전트 코드 실행
-    await process_expenses_data (user_prompt, data)
+    await process_expenses_data(user_prompt, data)
     
 async def process_expenses_data(prompt, expenses_data):
 
@@ -59,7 +66,69 @@ async def process_expenses_data(prompt, expenses_data):
             print(f"\n# Agent:\n{response}")
         except Exception as e:
             # 문제가 발생했습니다
-            print (e)
+            print(e)
+
+
+def _get_required_env(key: str) -> str:
+    value = os.getenv(key)
+    if not value:
+        raise RuntimeError(f"환경변수 {key} 가 설정되어 있지 않습니다.")
+    return value
+
+
+def send_mail_via_graph(to: str, subject: str, body: str) -> None:
+    tenant_id = _get_required_env('GRAPH_TENANT_ID')
+    client_id = _get_required_env('GRAPH_CLIENT_ID')
+    client_secret = _get_required_env('GRAPH_CLIENT_SECRET')
+    sender_address = _get_required_env('GRAPH_SENDER_ADDRESS')
+
+    credential = ClientSecretCredential(
+        tenant_id=tenant_id,
+        client_id=client_id,
+        client_secret=client_secret,
+    )
+    token = credential.get_token('https://graph.microsoft.com/.default').token
+
+    payload = {
+        'message': {
+            'subject': subject,
+            'body': {
+                'contentType': 'Text',
+                'content': body,
+            },
+            'toRecipients': [
+                {
+                    'emailAddress': {
+                        'address': to,
+                    }
+                }
+            ],
+        },
+        'saveToSentItems': True,
+    }
+
+    sender_path = quote(sender_address)
+    url = f'https://graph.microsoft.com/v1.0/users/{sender_path}/sendMail'
+
+    request = Request(
+        url=url,
+        data=json.dumps(payload).encode('utf-8'),
+        method='POST',
+        headers={
+            'Authorization': f'Bearer {token}',
+            'Content-Type': 'application/json',
+        },
+    )
+
+    try:
+        with urlopen(request, timeout=30) as response:
+            if response.status not in (200, 202):
+                raise RuntimeError(f'메일 발송 실패: HTTP {response.status}')
+    except HTTPError as e:
+        detail = e.read().decode('utf-8', errors='ignore')
+        raise RuntimeError(f'Graph API 오류(HTTP {e.code}): {detail}') from e
+    except URLError as e:
+        raise RuntimeError(f'네트워크 오류로 메일 발송 실패: {e.reason}') from e
 
 
 # 이메일 기능을 위한 도구 함수를 생성합니다.
@@ -68,9 +137,9 @@ def submit_claim(
     to: Annotated[str, Field(description="이메일을 받을 사람의 주소")],
     subject: Annotated[str, Field(description="이메일 제목")],
     body: Annotated[str, Field(description="이메일 본문 내용")]):
-        print("\nTo:", to)
-        print("Subject:", subject)
-        print(body, "\n")
+        send_mail_via_graph(to=to, subject=subject, body=body)
+        print(f"\n메일 발송 완료: {to}")
+        return "메일 발송이 완료되었습니다."
 
 
 if __name__ == "__main__":
